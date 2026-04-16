@@ -7,12 +7,14 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use clap::Parser;
+use reqwest::StatusCode as ReqwestStatusCode;
 use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::header::AUTHORIZATION;
@@ -29,9 +31,10 @@ use tiny_http::Server;
 use tiny_http::StatusCode;
 
 mod dump;
+mod gemini;
 mod read_api_key;
 use dump::ExchangeDumper;
-use read_api_key::read_auth_header_from_stdin;
+use read_api_key::read_auth_headers_from_stdin;
 
 /// CLI arguments for the proxy.
 #[derive(Debug, Clone, Parser)]
@@ -56,6 +59,10 @@ pub struct Args {
     /// Directory where request/response dumps should be written as JSON.
     #[arg(long, value_name = "DIR")]
     pub dump_dir: Option<PathBuf>,
+
+    /// Enable translation from Responses API to Chat Completions API
+    #[arg(long)]
+    pub gemini_bridge: bool,
 }
 
 #[derive(Serialize)]
@@ -69,9 +76,33 @@ struct ForwardConfig {
     host_header: HeaderValue,
 }
 
+/// Tracks the pool of available API keys parsed at startup.
+///
+/// Because the proxy spins off an independent thread for each incoming request,
+/// a `RwLock` is used around `KeyPool`. Threads read the current key quickly to
+/// build their outgoing requests, but if they encounter a `429 Too Many Requests`,
+/// they take a `write` lock to increment the pointer so subsequent proxy requests
+/// automatically failover to the next available key.
+struct KeyPool {
+    headers: Vec<HeaderValue>,
+    current_index: usize,
+}
+
 /// Entry point for the library main, for parity with other crates.
 pub fn run_main(args: Args) -> Result<()> {
-    let auth_header = read_auth_header_from_stdin()?;
+    let auth_headers_strs = read_auth_headers_from_stdin()?;
+    let mut pool_headers = Vec::new();
+    for auth_header in auth_headers_strs {
+        // As part of our effort to to keep each `auth_header` secret, we use a
+        // combination of `from_static()` and `set_sensitive(true)`.
+        let mut header_value = HeaderValue::from_static(auth_header);
+        header_value.set_sensitive(true);
+        pool_headers.push(header_value);
+    }
+    let key_pool = Arc::new(RwLock::new(KeyPool {
+        headers: pool_headers,
+        current_index: 0,
+    }));
 
     let upstream_url = Url::parse(&args.upstream_url).context("parsing --upstream-url")?;
     let host = match (upstream_url.host_str(), upstream_url.port()) {
@@ -110,8 +141,10 @@ pub fn run_main(args: Args) -> Result<()> {
     eprintln!("responses-api-proxy listening on {bound_addr}");
 
     let http_shutdown = args.http_shutdown;
+    let gemini_bridge = args.gemini_bridge;
     for request in server.incoming_requests() {
         let client = client.clone();
+        let key_pool = key_pool.clone();
         let forward_config = forward_config.clone();
         let dump_dir = dump_dir.clone();
         std::thread::spawn(move || {
@@ -122,10 +155,11 @@ pub fn run_main(args: Args) -> Result<()> {
 
             if let Err(e) = forward_request(
                 &client,
-                auth_header,
+                &key_pool,
                 &forward_config,
                 dump_dir.as_deref(),
                 request,
+                gemini_bridge,
             ) {
                 eprintln!("forwarding error: {e}");
             }
@@ -162,10 +196,11 @@ fn write_server_info(path: &Path, port: u16) -> Result<()> {
 
 fn forward_request(
     client: &Client,
-    auth_header: &'static str,
+    key_pool: &Arc<RwLock<KeyPool>>,
     config: &ForwardConfig,
     dump_dir: Option<&ExchangeDumper>,
     mut req: Request,
+    gemini_bridge: bool,
 ) -> Result<()> {
     // Only allow POST /v1/responses exactly, no query string.
     let method = req.method().clone();
@@ -183,6 +218,24 @@ fn forward_request(
     let reader = req.as_reader();
     reader.read_to_end(&mut body)?;
 
+    if gemini_bridge {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(json_body) => {
+                let translated = gemini::translate_request(json_body);
+                match serde_json::to_vec(&translated) {
+                    Ok(translated_bytes) => {
+                        body = translated_bytes;
+                    }
+                    Err(e) => eprintln!("Failed to serialize translated body: {}", e),
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to parse incoming body as JSON: {}", e);
+                eprintln!("Body was: {}", String::from_utf8_lossy(&body));
+            }
+        }
+    }
+
     let exchange_dump = dump_dir.and_then(|dump_dir| {
         dump_dir
             .dump_request(&method, &url_path, req.headers(), &body)
@@ -199,7 +252,10 @@ fn forward_request(
     for header in req.headers() {
         let name_ascii = header.field.as_str();
         let lower = name_ascii.to_ascii_lowercase();
-        if lower.as_str() == "authorization" || lower.as_str() == "host" {
+        if lower.as_str() == "authorization"
+            || lower.as_str() == "host"
+            || lower.as_str() == "content-length"
+        {
             continue;
         }
 
@@ -212,20 +268,55 @@ fn forward_request(
         }
     }
 
-    // As part of our effort to to keep `auth_header` secret, we use a
-    // combination of `from_static()` and `set_sensitive(true)`.
-    let mut auth_header_value = HeaderValue::from_static(auth_header);
-    auth_header_value.set_sensitive(true);
-    headers.insert(AUTHORIZATION, auth_header_value);
-
     headers.insert(HOST, config.host_header.clone());
 
-    let upstream_resp = client
-        .post(config.upstream_url.clone())
-        .headers(headers)
-        .body(body)
-        .send()
-        .context("forwarding request to upstream")?;
+    let max_attempts = { key_pool.read().unwrap().headers.len() };
+    let mut attempts = 0;
+
+    // Retry loop: If we encounter a `429 Too Many Requests` status from the upstream provider,
+    // we seamlessly swap to the next API key in the `KeyPool` and re-send the request.
+    // This perfectly insulates the parent proxy process (and Codex) from free-tier rate limits.
+    let upstream_resp = loop {
+        let auth_header_value = {
+            let pool = key_pool.read().unwrap();
+            pool.headers[pool.current_index].clone()
+        };
+
+        let mut current_headers = headers.clone();
+        current_headers.insert(AUTHORIZATION, auth_header_value);
+
+        let resp_result = client
+            .post(config.upstream_url.clone())
+            .headers(current_headers)
+            // It is safe (and very cheap) to clone the body bytes here since they are
+            // just a relatively small Vec<u8> JSON payload.
+            .body(body.clone())
+            .send();
+
+        match resp_result {
+            Ok(resp) => {
+                if resp.status() == ReqwestStatusCode::TOO_MANY_REQUESTS
+                    && attempts < max_attempts - 1
+                {
+                    attempts += 1;
+                    {
+                        let mut pool = key_pool.write().unwrap();
+                        let next_index = (pool.current_index + 1) % pool.headers.len();
+                        eprintln!(
+                            "responses-api-proxy: received 429 Too Many Requests on key {}/{}. Rotating to key {}.",
+                            pool.current_index + 1,
+                            max_attempts,
+                            next_index + 1
+                        );
+                        pool.current_index = next_index;
+                    }
+                    continue;
+                }
+                break resp;
+            }
+            Err(e) => return Err(e).context("forwarding request to upstream"),
+        }
+    };
 
     // We have to create an adapter between a `reqwest::blocking::Response`
     // and a `tiny_http::Response`. Fortunately, `reqwest::blocking::Response`
@@ -257,9 +348,18 @@ fn forward_request(
 
     let response_body: Box<dyn Read + Send> = if let Some(exchange_dump) = exchange_dump {
         let headers = upstream_resp.headers().clone();
-        Box::new(exchange_dump.tee_response_body(status.as_u16(), &headers, upstream_resp))
+        let tee = exchange_dump.tee_response_body(status.as_u16(), &headers, upstream_resp);
+        if gemini_bridge {
+            Box::new(gemini::GeminiSseAdapter::new(tee))
+        } else {
+            Box::new(tee)
+        }
     } else {
-        Box::new(upstream_resp)
+        if gemini_bridge {
+            Box::new(gemini::GeminiSseAdapter::new(upstream_resp))
+        } else {
+            Box::new(upstream_resp)
+        }
     };
 
     let response = Response::new(

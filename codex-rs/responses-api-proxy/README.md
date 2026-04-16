@@ -41,7 +41,7 @@ curl --fail --silent --show-error "${PROXY_BASE_URL}/shutdown"
 ## CLI
 
 ```
-codex-responses-api-proxy [--port <PORT>] [--server-info <FILE>] [--http-shutdown] [--upstream-url <URL>] [--dump-dir <DIR>]
+codex-responses-api-proxy [--port <PORT>] [--server-info <FILE>] [--http-shutdown] [--upstream-url <URL>] [--dump-dir <DIR>] [--gemini-bridge]
 ```
 
 - `--port <PORT>`: Port to bind on `127.0.0.1`. If omitted, an ephemeral port is chosen.
@@ -49,6 +49,7 @@ codex-responses-api-proxy [--port <PORT>] [--server-info <FILE>] [--http-shutdow
 - `--http-shutdown`: If set, enables `GET /shutdown` to exit the process with code `0`.
 - `--upstream-url <URL>`: Absolute URL to forward requests to. Defaults to `https://api.openai.com/v1/responses`.
 - `--dump-dir <DIR>`: If set, writes one request JSON file and one response JSON file per accepted proxy call under this directory. Filenames use a shared sequence/timestamp prefix so each pair is easy to correlate.
+- `--gemini-bridge`: Enables the Gemini translation layer. This converts incoming Codex "Responses API" calls into Gemini-compatible "OpenAI Chat Completions" calls. It also handles stateful reasoning context via the `thought_signature` protocol.
 - Authentication is fixed to `Authorization: Bearer <key>` to match the Codex CLI expectations.
 
 For Azure, for example (ensure your deployment accepts `Authorization: Bearer <key>`):
@@ -60,6 +61,21 @@ printenv AZURE_OPENAI_API_KEY | env -u AZURE_OPENAI_API_KEY codex-responses-api-
   --upstream-url "https://YOUR_PROJECT_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT/responses?api-version=2025-04-01-preview"
 ```
 
+## Gemini Smart Bridge
+
+When `--gemini-bridge` is enabled, the proxy performs sophisticated protocol translation:
+
+- **Responses API to Chat Completions**: Codex uses a specialized "Responses API" with a specific SSE event flow. Gemini (and typical OpenAI endpoints) uses the "Chat Completions" API. The proxy translates `ResponseItem` models to `ChatMessage` models on the fly.
+- **Thought Signature Caching**: Gemini 3.0 models use an encrypted reasoning token called a `thought_signature`. This token must be sent back to Gemini in subsequent tool-calling turns, or the model throws a `400 Bad Request`. Since Codex discards arbitrary JSON fields in its history, the proxy intercepts these signatures from the Gemini SSE stream, caches them in-memory, and automatically reinjects them into later turns.
+
+## Rate Limit Failover
+
+The proxy supports multiple API keys to mitigate strict "Free Tier" rate limits (e.g., 15 RPM).
+
+- **Multi-Key Ingestion**: You can provide a comma-separated list of keys via `stdin` (e.g., `printenv GEMINI_API_KEYS | codex-responses-api-proxy`).
+- **Automatic Rotation**: On every request, the proxy uses the current key from a `KeyPool`.
+- **429 Interception**: If Gemini returns a `429 Too Many Requests` status, the proxy catches the error before surfacing it to Codex. It invisibly retires the current key, selects the next backup, and retries the request.
+
 ## Notes
 
 - Only `POST /v1/responses` is permitted. No query strings are allowed.
@@ -70,13 +86,14 @@ printenv AZURE_OPENAI_API_KEY | env -u AZURE_OPENAI_API_KEY codex-responses-api-
 Care is taken to restrict access/copying to the value of `OPENAI_API_KEY` retained in memory:
 
 - We leverage [`codex_process_hardening`](https://github.com/openai/codex/blob/main/codex-rs/process-hardening/README.md) so `codex-responses-api-proxy` is run with standard process-hardening techniques.
-- At startup, we allocate a `1024` byte buffer on the stack and copy `"Bearer "` into the start of the buffer.
-- We then read from `stdin`, copying the contents into the buffer after `"Bearer "`.
-- After verifying the key matches `/^[a-zA-Z0-9_-]+$/` (and does not exceed the buffer), we create a `String` from that buffer (so the data is now on the heap).
+- At startup, we allocate a `1024` byte buffer on the stack.
+- We then read the comma-separated API key list from `stdin` into the buffer.
+- After verifying the keys belong to the safe set `/^[a-zA-Z0-9_-]+$/` and commas, the proxy splits the list.
+- For each individual key, it allocates exactly one `String` formatted as `Bearer <key>` (so the secrets are on the heap).
 - We zero out the stack-allocated buffer using https://crates.io/crates/zeroize so it is not optimized away by the compiler.
-- We invoke `.leak()` on the `String` so we can treat its contents as a `&'static str`, as it will live for the rest of the process.
-- On UNIX, we `mlock(2)` the memory backing the `&'static str`.
+- We invoke `.leak()` on each `String` so we can treat their contents as a `&'static str` for the process lifetime.
+- On UNIX, we `mlock(2)` the memory backing every `&'static str` in the pool.
 - When using the `&'static str` when building an HTTP request, we use `HeaderValue::from_static()` to avoid copying the `&str`.
-- We also invoke `.set_sensitive(true)` on the `HeaderValue`, which in theory indicates to other parts of the HTTP stack that the header should be treated with "special care" to avoid leakage:
+- We also invoke `.set_sensitive(true)` on every `HeaderValue` in the `KeyPool`.
 
 https://github.com/hyperium/http/blob/439d1c50d71e3be3204b6c4a1bf2255ed78e1f93/src/header/value.rs#L346-L376

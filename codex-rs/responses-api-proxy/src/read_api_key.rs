@@ -13,12 +13,12 @@ const AUTH_HEADER_PREFIX: &[u8] = b"Bearer ";
 /// as a `&'static str` whose bytes are locked in memory to avoid accidental
 /// exposure.
 #[cfg(unix)]
-pub(crate) fn read_auth_header_from_stdin() -> Result<&'static str> {
-    read_auth_header_with(read_from_unix_stdin)
+pub(crate) fn read_auth_headers_from_stdin() -> Result<Vec<&'static str>> {
+    read_auth_headers_with(read_from_unix_stdin)
 }
 
 #[cfg(windows)]
-pub(crate) fn read_auth_header_from_stdin() -> Result<&'static str> {
+pub(crate) fn read_auth_headers_from_stdin() -> Result<Vec<&'static str>> {
     use std::io::Read;
 
     // Use of `stdio::io::stdin()` has the problem mentioned in the docstring on
@@ -26,7 +26,7 @@ pub(crate) fn read_auth_header_from_stdin() -> Result<&'static str> {
     // be replaced the low-level Windows equivalent. Because we do not have an
     // equivalent of mlock() on Windows right now, it is not pressing until we
     // address that issue.
-    read_auth_header_with(|buffer| std::io::stdin().read(buffer))
+    read_auth_headers_with(|buffer| std::io::stdin().read(buffer))
 }
 
 /// We perform a low-level read with `read(2)` because `stdio::io::stdin()` has
@@ -69,28 +69,26 @@ fn read_from_unix_stdin(buffer: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
-fn read_auth_header_with<F>(mut read_fn: F) -> Result<&'static str>
+fn read_auth_headers_with<F>(mut read_fn: F) -> Result<Vec<&'static str>>
 where
     F: FnMut(&mut [u8]) -> std::io::Result<usize>,
 {
     // TAKE CARE WHEN MODIFYING THIS CODE!!!
     //
-    // This function goes to great lengths to avoid leaving the API key in
-    // memory longer than necessary and to avoid copying it around. We read
-    // directly into a stack buffer so the only heap allocation should be the
-    // one to create the String (with the exact size) for the header value,
-    // which we then immediately protect with mlock(2).
+    // This function goes to great lengths to avoid leaving the API key(s) in
+    // memory longer than necessary and to avoid copying them around. We read
+    // directly into a stack buffer. When splitting multiple keys, we create exactly
+    // one heap allocation per key for the header value (with the exact size),
+    // which we then immediately protect with mlock(2). The raw stack buffer
+    // is manually zeroized before the function returns or errors.
     let mut buf = [0u8; BUFFER_SIZE];
-    buf[..AUTH_HEADER_PREFIX.len()].copy_from_slice(AUTH_HEADER_PREFIX);
-
-    let prefix_len = AUTH_HEADER_PREFIX.len();
-    let capacity = buf.len() - prefix_len;
-    let mut total_read = 0usize; // number of bytes read into the token region
+    let capacity = buf.len();
+    let mut total_read = 0usize;
     let mut saw_newline = false;
     let mut saw_eof = false;
 
     while total_read < capacity {
-        let slice = &mut buf[prefix_len + total_read..];
+        let slice = &mut buf[total_read..];
         let read = match read_fn(slice) {
             Ok(n) => n,
             Err(err) => {
@@ -104,40 +102,36 @@ where
             break;
         }
 
-        // Search only the newly written region for a newline.
         let newly_written = &slice[..read];
         if let Some(pos) = newly_written.iter().position(|&b| b == b'\n') {
-            total_read += pos + 1; // include the newline for trimming below
+            total_read += pos + 1;
             saw_newline = true;
             break;
         }
 
         total_read += read;
-
-        // Continue loop; if buffer fills without newline/EOF we'll error below.
     }
 
-    // If buffer filled and we did not see newline or EOF, error out.
     if total_read == capacity && !saw_newline && !saw_eof {
         buf.zeroize();
         return Err(anyhow!(
-            "API key is too large to fit in the {BUFFER_SIZE}-byte buffer"
+            "API key list is too large to fit in the {BUFFER_SIZE}-byte buffer"
         ));
     }
 
-    let mut total = prefix_len + total_read;
-    while total > prefix_len && (buf[total - 1] == b'\n' || buf[total - 1] == b'\r') {
+    let mut total = total_read;
+    while total > 0 && (buf[total - 1] == b'\n' || buf[total - 1] == b'\r') {
         total -= 1;
     }
 
-    if total == AUTH_HEADER_PREFIX.len() {
+    if total == 0 {
         buf.zeroize();
         return Err(anyhow!(
-            "API key must be provided via stdin (e.g. printenv OPENAI_API_KEY | codex responses-api-proxy)"
+            "API key must be provided via stdin (e.g. printenv GEMINI_API_KEYS | codex responses-api-proxy)"
         ));
     }
 
-    if let Err(err) = validate_auth_header_bytes(&buf[AUTH_HEADER_PREFIX.len()..total]) {
+    if let Err(err) = validate_auth_header_bytes(&buf[..total]) {
         buf.zeroize();
         return Err(err);
     }
@@ -145,20 +139,34 @@ where
     let header_str = match std::str::from_utf8(&buf[..total]) {
         Ok(value) => value,
         Err(err) => {
-            // In theory, validate_auth_header_bytes() should have caught
-            // any invalid UTF-8 sequences, but just in case...
             buf.zeroize();
             return Err(err).context("reading Authorization header from stdin as UTF-8");
         }
     };
 
-    let header_value = String::from(header_str);
+    let mut keys = Vec::new();
+    for key in header_str.split(',') {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let formatted = format!(
+            "{} {}",
+            std::str::from_utf8(AUTH_HEADER_PREFIX).unwrap().trim(),
+            key
+        );
+        let leaked: &'static mut str = formatted.leak();
+        mlock_str(leaked);
+        keys.push(leaked as &'static str);
+    }
+
     buf.zeroize();
 
-    let leaked: &'static mut str = header_value.leak();
-    mlock_str(leaked);
+    if keys.is_empty() {
+        return Err(anyhow!("No valid API keys found"));
+    }
 
-    Ok(leaked)
+    Ok(keys)
 }
 
 #[cfg(unix)]
@@ -208,13 +216,13 @@ fn mlock_str(_value: &str) {}
 fn validate_auth_header_bytes(key_bytes: &[u8]) -> Result<()> {
     if key_bytes
         .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b','))
     {
         return Ok(());
     }
 
     Err(anyhow!(
-        "API key may only contain ASCII letters, numbers, '-' or '_'"
+        "API key may only contain ASCII letters, numbers, ',', '-' or '_'"
     ))
 }
 
@@ -227,7 +235,7 @@ mod tests {
     #[test]
     fn reads_key_with_no_newlines() {
         let mut sent = false;
-        let result = read_auth_header_with(|buf| {
+        let result = read_auth_headers_with(|buf| {
             if sent {
                 return Ok(0);
             }
@@ -238,14 +246,31 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(result, "Bearer sk-abc123");
+        assert_eq!(result, vec!["Bearer sk-abc123"]);
+    }
+
+    #[test]
+    fn reads_multiple_keys() {
+        let mut sent = false;
+        let result = read_auth_headers_with(|buf| {
+            if sent {
+                return Ok(0);
+            }
+            let data = b"sk-abc123,sk-def456";
+            buf[..data.len()].copy_from_slice(data);
+            sent = true;
+            Ok(data.len())
+        })
+        .unwrap();
+
+        assert_eq!(result, vec!["Bearer sk-abc123", "Bearer sk-def456"]);
     }
 
     #[test]
     fn reads_key_with_short_reads() {
         let mut chunks: VecDeque<&[u8]> =
             VecDeque::from(vec![b"sk-".as_ref(), b"abc".as_ref(), b"123\n".as_ref()]);
-        let result = read_auth_header_with(|buf| match chunks.pop_front() {
+        let result = read_auth_headers_with(|buf| match chunks.pop_front() {
             Some(chunk) if !chunk.is_empty() => {
                 buf[..chunk.len()].copy_from_slice(chunk);
                 Ok(chunk.len())
@@ -254,13 +279,13 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(result, "Bearer sk-abc123");
+        assert_eq!(result, vec!["Bearer sk-abc123"]);
     }
 
     #[test]
     fn reads_key_and_trims_newlines() {
         let mut sent = false;
-        let result = read_auth_header_with(|buf| {
+        let result = read_auth_headers_with(|buf| {
             if sent {
                 return Ok(0);
             }
@@ -271,33 +296,33 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(result, "Bearer sk-abc123");
+        assert_eq!(result, vec!["Bearer sk-abc123"]);
     }
 
     #[test]
     fn errors_when_no_input_provided() {
-        let err = read_auth_header_with(|_| Ok(0)).unwrap_err();
+        let err = read_auth_headers_with(|_| Ok(0)).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("must be provided"));
     }
 
     #[test]
     fn errors_when_buffer_filled() {
-        let err = read_auth_header_with(|buf| {
-            let data = vec![b'a'; BUFFER_SIZE - AUTH_HEADER_PREFIX.len()];
+        let err = read_auth_headers_with(|buf| {
+            let data = vec![b'a'; BUFFER_SIZE];
             buf[..data.len()].copy_from_slice(&data);
             Ok(data.len())
         })
         .unwrap_err();
         let message = format!("{err:#}");
         let expected_error =
-            format!("API key is too large to fit in the {BUFFER_SIZE}-byte buffer");
+            format!("API key list is too large to fit in the {BUFFER_SIZE}-byte buffer");
         assert!(message.contains(&expected_error));
     }
 
     #[test]
     fn propagates_io_error() {
-        let err = read_auth_header_with(|_| Err(io::Error::other("boom"))).unwrap_err();
+        let err = read_auth_headers_with(|_| Err(io::Error::other("boom"))).unwrap_err();
 
         let io_error = err.downcast_ref::<io::Error>().unwrap();
         assert_eq!(io_error.kind(), io::ErrorKind::Other);
@@ -307,7 +332,7 @@ mod tests {
     #[test]
     fn errors_on_invalid_utf8() {
         let mut sent = false;
-        let err = read_auth_header_with(|buf| {
+        let err = read_auth_headers_with(|buf| {
             if sent {
                 return Ok(0);
             }
@@ -319,13 +344,15 @@ mod tests {
         .unwrap_err();
 
         let message = format!("{err:#}");
-        assert!(message.contains("API key may only contain ASCII letters, numbers, '-' or '_'"));
+        assert!(
+            message.contains("API key may only contain ASCII letters, numbers, ',', '-' or '_'")
+        );
     }
 
     #[test]
     fn errors_on_invalid_characters() {
         let mut sent = false;
-        let err = read_auth_header_with(|buf| {
+        let err = read_auth_headers_with(|buf| {
             if sent {
                 return Ok(0);
             }
@@ -337,6 +364,8 @@ mod tests {
         .unwrap_err();
 
         let message = format!("{err:#}");
-        assert!(message.contains("API key may only contain ASCII letters, numbers, '-' or '_'"));
+        assert!(
+            message.contains("API key may only contain ASCII letters, numbers, ',', '-' or '_'")
+        );
     }
 }
